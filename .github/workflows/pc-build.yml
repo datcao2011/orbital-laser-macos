@@ -1,0 +1,180 @@
+name: pc-build
+
+# Builds the Orbital Laser build of Horizon for Windows x86-64, together with the mod, and uploads a zip.
+#
+#   Actions -> build Windows -> Run workflow
+#   git tag v0.5.20 && git push origin v0.5.20        (also attaches the zip to a GitHub release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      horizon_ref:
+        description: "Stink-O/horizon tag or branch to build"
+        required: true
+        default: orbital-mod-api-14
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  HORIZON_REPO: Stink-O/horizon
+
+jobs:
+  build:
+    name: Windows x86_64
+    env:
+      HORIZON_REF: ${{ github.event.inputs.horizon_ref || 'orbital-mod-api-14' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out this repository (the mod and its setup)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the Horizon fork the mod runs on
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HORIZON_REPO }}
+          ref: ${{ env.HORIZON_REF }}
+          path: horizon-src
+          persist-credentials: false
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: horizon-src -> target
+          shared-key: windows-x86_64
+          key: ${{ env.HORIZON_REF }}
+
+      - name: Build Horizon (client, horizon-ctl, horizon-prepare, horizon-server and the mod tool)
+        working-directory: horizon-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features horizon-client/mods \
+            -p horizon-client --bin horizon-client --bin horizon-ctl \
+            -p horizon-prepare --bin horizon-prepare \
+            -p horizon-server --bin horizon-server \
+            -p cargo-horizon-mod --bin cargo-horizon-mod
+
+      - name: Every program starts
+        working-directory: horizon-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/horizon-client.exe --help | grep -q -- '--resources'
+          ./target/release/horizon-ctl.exe --help > /dev/null
+          ./target/release/horizon-prepare.exe --help | grep -q -- '--minecraft-dir'
+
+      - name: Build the mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool="$GITHUB_WORKSPACE/horizon-src/target/release/cargo-horizon-mod.exe"
+          test -x "$tool"
+          python tools/build_mod.py --cargo-horizon-mod "$tool"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="orbital-laser-windows-x86_64"
+          out="dist/$name"
+          rm -rf "$out"
+          mkdir -p "$out"
+
+          (cd horizon-src && cargo run --locked -p xtask -- \
+            package target/release/horizon-client.exe "../$out/horizon")
+          cp -R dist/orbital "$out/orbital"
+          cp orbital-setup.py install.py "$out/"
+
+          mkdir -p "$out/horizon"
+          cp tools/windows/play.bat tools/windows/prepare.bat "$out/"
+          cp tools/windows/README-WINDOWS.txt "$out/"
+
+          cat > "$out/README-WINDOWS-root.txt" <<TXT
+          Orbital Laser for Windows
+          =========================
+
+          This zip holds:
+            horizon/           the Orbital Laser build of Horizon
+            orbital/           the mod, built from source
+            orbital-setup.py   prepares the game, installs the mod and starts it
+            play.bat           starts all of that beside itself
+            prepare.bat        makes the game's resources from your own Minecraft
+
+          You need your own Minecraft Java Edition 26.3, played once from the official launcher,
+          Java 25 (a JDK) and the 26.3 server.jar.
+
+          Double-click prepare.bat first, then play.bat.
+          TXT
+
+          cd dist
+          powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip' -Force"
+          sha256sum "$name.zip" > "$name.zip.sha256" 2>/dev/null || (cd .. && python -c "import hashlib;print(hashlib.sha256(open('dist/$name.zip','rb').read()).hexdigest()+'  dist/$name.zip')" > "dist/$name.zip.sha256")
+          ls -lh "$name.zip"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbital-laser-windows-x86_64
+          path: |
+            dist/orbital-laser-windows-x86_64.zip
+            dist/orbital-laser-windows-x86_64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### Orbital Laser for Windows (x86_64)"
+            echo
+            echo "Download the **orbital-laser-windows-x86_64** artifact, unzip it and run \`prepare.bat\` then \`play.bat\`."
+            echo
+            echo '```'
+            cat "dist/orbital-laser-windows-x86_64.zip.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Attach the zip to the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/*windows*.zip dist/*windows*.sha256 --clobber
+          else
+            gh release create "$TAG" dist/*windows*.zip dist/*windows*.sha256 --generate-notes --title "Orbital Laser $TAG"
+          fi

@@ -1142,10 +1142,17 @@ pub fn we_eye_dir(data: &[u32], t: f64) -> [f64; 3] {
 
 /// `src` with its `[generated constants]` block put right (build.rs: the pass always has Rust's numbers).
 pub fn we_splice_consts(src: &str) -> String {
-    let (Some(a), Some(b)) = (src.find("// [generated constants]"), src.find("// [end generated constants]\n")) else {
-        panic!("worldeater_path.wgsl has no [generated constants] block");
-    };
-    format!("{}{}{}", &src[..a], we_wgsl_consts(), &src[b + "// [end generated constants]\n".len()..])
+    let a = src.find("// [generated constants]").expect("worldeater_path.wgsl has no [generated constants] block");
+    let end_marker = "// [end generated constants]";
+    let b = src.find(end_marker).expect("worldeater_path.wgsl has no [end generated constants] block");
+    // skip the marker plus a trailing newline (and an optional carriage return on Windows checkouts)
+    let mut cut = b + end_marker.len();
+    if cut < src.len() && src.as_bytes()[cut] == b'\n' {
+        cut += 1;
+    } else if cut + 1 < src.len() && src.as_bytes()[cut] == b'\r' && src.as_bytes()[cut + 1] == b'\n' {
+        cut += 2;
+    }
+    format!("{}{}{}", &src[..a], we_wgsl_consts(), &src[cut..])
 }
 
 #[cfg(test)]
