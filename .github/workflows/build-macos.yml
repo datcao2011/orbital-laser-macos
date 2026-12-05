@@ -109,8 +109,9 @@ jobs:
         # writes dist/orbital (mod.wasm, assets and data).
         run: |
           set -euo pipefail
-          python3 tools/build_mod.py \
-            --cargo-horizon-mod horizon-src/target/release/cargo-horizon-mod
+          tool="$GITHUB_WORKSPACE/horizon-src/target/release/cargo-horizon-mod"
+          test -x "$tool"
+          python3 tools/build_mod.py --cargo-horizon-mod "$tool"
 
       - name: Package
         run: |
