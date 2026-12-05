@@ -1,0 +1,239 @@
+name: build macOS
+
+# Builds the Orbital Laser build of Horizon for macOS, together with the mod, and uploads a zip that can be
+# unzipped and started with ./play-macos.sh. The Linux x86-64 build is published by Stink-O/horizon; this
+# workflow is for the Macs that release does not cover.
+#
+#   Actions -> build macOS -> Run workflow            (both architectures)
+#   git tag v0.5.20 && git push origin v0.5.20        (also attaches the zips to a GitHub release)
+#
+# Minecraft is not included: play-macos.sh uses the copy you own (Java Edition 26.3, played once) to prepare
+# Horizon's resources. The build is ad hoc signed, so the first launch may need right-click > Open.
+
+on:
+  workflow_dispatch:
+    inputs:
+      horizon_ref:
+        description: "Stink-O/horizon tag or branch to build"
+        required: true
+        default: orbital-mod-api-14
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  HORIZON_REPO: Stink-O/horizon
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    env:
+      # The release the mod 0.5.20 needs. `workflow_dispatch` can name another tag or the branch.
+      HORIZON_REF: ${{ github.event.inputs.horizon_ref || 'orbital-mod-api-14' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub's Intel runner and Apple Silicon runner, one native build each.
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out this repository (the mod and its setup)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the Horizon fork the mod runs on
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HORIZON_REPO }}
+          ref: ${{ env.HORIZON_REF }}
+          path: horizon-src
+          persist-credentials: false
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: horizon-src -> target
+          shared-key: macos-${{ matrix.arch }}
+          key: ${{ env.HORIZON_REF }}
+
+      - name: Build Horizon (client, horizon-ctl, horizon-prepare, horizon-server and the mod tool)
+        working-directory: horizon-src
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features horizon-client/mods \
+            -p horizon-client --bin horizon-client --bin horizon-ctl \
+            -p horizon-prepare --bin horizon-prepare \
+            -p horizon-server --bin horizon-server \
+            -p cargo-horizon-mod --bin cargo-horizon-mod
+
+      - name: Every program starts
+        working-directory: horizon-src
+        run: |
+          set -euo pipefail
+          ./target/release/horizon-client --help | grep -q -- '--resources'
+          ./target/release/horizon-ctl --help > /dev/null
+          ./target/release/horizon-prepare --help | grep -q -- '--minecraft-dir'
+
+      - name: Sign the programs (ad hoc)
+        # Apple Silicon only runs signed code; an ad hoc signature also keeps the three programs consistent
+        # on Intel. Without a Developer ID, Gatekeeper still asks the first time: right-click > Open.
+        run: |
+          set -euo pipefail
+          for binary in horizon-client horizon-ctl horizon-prepare horizon-server; do
+            codesign --force --sign - "horizon-src/target/release/$binary"
+            codesign --verify --strict "horizon-src/target/release/$binary"
+          done
+
+      - name: Build the mod
+        # The same tool the fork ships, built above; it checks the mod's imports against its manifest and
+        # writes dist/orbital (mod.wasm, assets and data).
+        run: |
+          set -euo pipefail
+          python3 tools/build_mod.py \
+            --cargo-horizon-mod horizon-src/target/release/cargo-horizon-mod
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="orbital-laser-macos-${{ matrix.arch }}"
+          out="dist/$name"
+          rm -rf "$out"
+          mkdir -p "$out"
+
+          # The fork's own packager: the programs, PLAY.txt and what horizon-prepare needs beside them
+          # (research-lock.json and the Java exporters it compiles). Without those, a fresh Mac can't
+          # make its resources from its own Minecraft.
+          (cd horizon-src && cargo run --locked -p xtask -- \
+            package target/release/horizon-client "../$out/horizon-orbital")
+          codesign --verify --strict "$out/horizon-orbital/horizon-client"
+
+          cp -R dist/orbital "$out/orbital"
+          cp orbital-setup.py install.py "$out/"
+
+          cat > "$out/README-ORBITAL.txt" <<TXT
+          The Orbital Laser build of Horizon (fork release ${HORIZON_REF}), for macOS.
+          Built by .github/workflows/build-macos.yml in datcao2011/orbital-laser-macos.
+          TXT
+
+          cat > "$out/play-macos.sh" <<'SH'
+          #!/bin/sh
+          # Start the build beside this script. orbital-setup.py prepares Horizon's resources from your own
+          # Minecraft Java Edition 26.3, installs the mod and starts the game.
+          set -eu
+          if ! command -v python3 > /dev/null 2>&1; then
+            echo "Python 3 is needed. Install it from https://www.python.org/downloads/ (or 'xcode-select --install')." >&2
+            exit 1
+          fi
+          here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          export HORIZON_ORBITAL="$here/horizon-orbital"
+          exec python3 "$here/orbital-setup.py" "$@"
+          SH
+          chmod +x "$out/play-macos.sh"
+
+          cat > "$out/README-MACOS.txt" <<'TXT'
+          Orbital Laser for macOS
+          =======================
+
+          This zip holds:
+            horizon-orbital/   the Orbital Laser build of Horizon and what horizon-prepare needs
+            orbital/           the mod, built from source
+            orbital-setup.py   prepares the game, installs the mod and starts it
+            play-macos.sh      starts all of that beside itself
+
+          You need your own Minecraft Java Edition 26.3, played once from your launcher, and Python 3.
+
+            1. Unzip this folder.
+            2. In Terminal, from this folder:   ./play-macos.sh
+            3. In the game:                     /orbital give
+
+          The first run prepares Horizon's resources from your Minecraft (a minute or two), installs the mod
+          into Horizon's game folder and starts a creative test world called OrbitalTest. Minecraft itself
+          is never downloaded.
+
+          macOS may block downloaded programs the first time. If one does not open, right-click it and press
+          Open, or clear the quarantine flag for this folder:
+
+            xattr -dr com.apple.quarantine .
+
+          From then on:   ./play-macos.sh            starts OrbitalTest
+                          ./play-macos.sh MyWorld    starts a world of yours (back it up first!)
+                          ./play-macos.sh --check    says what is there and what is missing, changes nothing
+
+          Strikes wreck the land for good. Type /orbital terrain off first if you only want the light and
+          sound. The wheel opens with R while you hold the Designator; hold right-click to fire.
+
+          Always start the game with play-macos.sh: stock Horizon and the Horizon launcher cannot run the mod.
+          TXT
+
+          ditto -c -k --norsrc --noextattr --noqtn --keepParent "$out" "dist/$name.zip"
+          shasum -a 256 "dist/$name.zip" > "dist/$name.zip.sha256"
+          ls -lh "dist/$name.zip"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbital-laser-macos-${{ matrix.arch }}
+          path: |
+            dist/orbital-laser-macos-${{ matrix.arch }}.zip
+            dist/orbital-laser-macos-${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          {
+            echo "### Orbital Laser for macOS (${{ matrix.arch }})"
+            echo
+            echo "Download the **orbital-laser-macos-${{ matrix.arch }}** artifact, unzip it and run \`./play-macos.sh\`."
+            echo
+            echo '```'
+            cat "dist/orbital-laser-macos-${{ matrix.arch }}.zip.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Attach the zips to the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/*.sha256 --clobber
+          else
+            gh release create "$TAG" dist/*.zip dist/*.sha256 --generate-notes --title "Orbital Laser $TAG"
+          fi
